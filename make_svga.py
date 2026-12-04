@@ -148,15 +148,19 @@ def solid_fill(m, alpha, thr=0.42, max_area=0.10, min_m=0.12):
     S = np.clip(ndi.gaussian_filter(holes.astype(np.float32), 0.8) * 1.3, 0, 1)
     return S * smoothstep(0.06, 0.16, m)   # الأسود التام يبقى شفافاً (فجوات الزخرفة)
 
-def key_black(rgba, level, gain, solid=True):
+def key_black(rgba, level, gain, solid=True, plate=None):
     """مفتاح سطوع للتوهج: ألفا = السطوع بعد طرح مستوى الأسود (يقتل ضجيج الضغط).
     solid: يجعل الأجزاء الداكنة داخل الأجسام الصلبة معتمة بدل أن تظهر شفافة."""
     a = rgba.astype(np.float32) / 255.0
     rgb, al = a[..., :3], a[..., 3]
-    rgb = np.clip((rgb - level) / (1.0 - level), 0, 1)
+    if plate is not None:   # نطرح لوحة الخلفية الحقيقية (لكل قناة) بدل رقم ثابت
+        rgb = np.clip((rgb - plate - level) / np.maximum(1.0 - plate - level, 1e-3), 0, 1)
+    else:
+        rgb = np.clip((rgb - level) / (1.0 - level), 0, 1)
     m = rgb.max(axis=2)
     alpha = np.clip(m * gain, 0, 1)
     alpha = smoothstep(0.0, 1.0, alpha) * 0.35 + alpha * 0.65   # ذيل ناعم للتوهج
+    if plate is not None: alpha = alpha * smoothstep(0.0, 0.10, m)   # كتف ناعم يقتل الضباب الخافت
     alpha[m < 0.02] = 0
     out = np.clip(rgb / np.maximum(m, 1e-4)[..., None], 0, 1)
     if solid:
@@ -167,12 +171,26 @@ def key_black(rgba, level, gain, solid=True):
             alpha = np.maximum(alpha, S)
     return np.dstack([out, alpha * al])
 
+def estimate_plate(frames, cap=0.30, pct=15, max_samples=16):
+    """يقدّر لوحة الخلفية الثابتة (لكل قناة) كأدنى سطوع زمني لكل بكسل.
+    الخلفية في فيديوهات الذكاء الاصطناعي ليست سوداء حقيقية (رمادي/أزرق داكن + انعكاس أرضية)، وطرح رقم ثابت
+    يترك \"ضباباً\" فاتحاً على اللوحة كلها حدّه عند الحافة يظهر كخط أبيض عمودي. cap يمنع محو الأجزاء الداكنة من الجسم."""
+    if ndi is None: return None
+    idx = np.linspace(0, len(frames) - 1, min(max_samples, len(frames))).astype(int)
+    raw = np.stack([np.asarray(frames[i].convert('RGB'), np.float32) / 255.0 for i in idx])
+    P = np.percentile(raw, pct, axis=0)                      # (h,w,3)
+    # محايدة: أدنى قناة فقط (تُطرح بالتساوي من القنوات الثلاث) كي لا تتلوّن ظلال الجسم الذهبي بالأحمر؛
+    # وأي بكسل يبقى ساطعاً طوال الفيديو (> cap) هو جسم دائم لا خلفية فلا يُطرح منه شيء
+    plate = np.where(P.max(axis=-1) <= cap, P.min(axis=-1), 0.0)[..., None]
+    plate = ndi.minimum_filter(plate, size=(9, 9, 1))      # حذر عند حواف الجسم
+    return ndi.gaussian_filter(plate, (6, 6, 0)).astype(np.float32)
+
 def apply_key(im, key, bg, a):
     arr = np.asarray(im.convert('RGBA'))
     if key == 'none':
         res = arr.astype(np.float32) / 255.0
     elif key == 'black':
-        res = key_black(arr, a.black_level, a.gain, not a.no_solid)
+        res = key_black(arr, a.black_level, a.gain, not a.no_solid, getattr(a, 'plate', None))
     else:
         res = key_color(arr, bg, a.tol, a.soft, a.despill)
     al = res[..., 3]
@@ -487,6 +505,8 @@ def main():
     ap.add_argument('--dither', type=float, default=0.5, help='تنعيم تدرجات الألوان (0-1) لتقليل التقطّع')
     ap.add_argument('--dedup', type=float, default=0.6, help='دمج الإطارات المتشابهة (0 = عطّل). أعلى = ملف أصغر')
     ap.add_argument('--min-fps', type=int, default=15, help='أدنى fps يسمح به الضبط التلقائي (مثل 15 لحركة أنعم)')
+    ap.add_argument('--no-plate', action='store_true', help='عطّل طرح لوحة الخلفية في --key black (يعود لمستوى أسود ثابت)')
+    ap.add_argument('--plate-cap', type=float, default=0.30, help='أقصى سطوع يُعدّ خلفية ثابتة (0-1)')
     ap.add_argument('--no-edge-clean', action='store_true', help='عطّل حذف خط الحافة الثابت (عمود/صف شبه شفاف على حدود اللوحة)')
     ap.add_argument('--no-crop', action='store_true', help='عطّل قصّ كل إطار على حدود محتواه')
     ap.add_argument('--target-mb', type=float, default=None, help='الحد الأقصى للحجم (افتراضي 5.5 للهدايا و3.5 للإطارات)')
@@ -533,7 +553,12 @@ def main():
             blk = Image.new('RGBA', f.size, (0, 0, 0, 255)); blk.alpha_composite(f); fixed.append(blk)
         frames = fixed
         if a.black_level is None: a.black_level = 0.02
-    if a.black_level is None: a.black_level = 0.07
+    a.plate = None
+    if key == 'black' and not is_ready and not a.no_plate:
+        a.plate = estimate_plate(frames, a.plate_cap)
+        if a.plate is not None:
+            print(f'لوحة الخلفية: متوسط سطوع={int(a.plate.mean() * 255)} (يُطرح من كل إطار لإزالة الضباب)')
+    if a.black_level is None: a.black_level = 0.03 if a.plate is not None else 0.07
     arrs = [apply_key(im, key, bg, a) for im in frames]
     del frames
     if not a.no_edge_clean:
