@@ -190,6 +190,32 @@ def apply_key(im, key, bg, a):
     res = np.dstack([res[..., :3], al])
     return res  # float32 0..1 (غير مضروب مسبقاً)
 
+def clean_edges(arrs, max_lines=3):
+    """يحذف خطاً ثابتاً بعرض 1-3 بكسل على حافة اللوحة (عمود/صف شبه شفاف كامل الطول في كل الإطارات).
+    هذا هو \"الخط الأبيض/الرمادي العمودي\" الذي ينتج عن حافة الفيديو أو عن مصدر قديم؛ المحتوى الحقيقي
+    لا يملأ الحافة كاملة في كل الإطارات، فلا يُمَسّ. يعيد عدد الخطوط المحذوفة لكل جهة."""
+    A = np.stack([a[..., 3] for a in arrs]) > 0.04          # (n, h, w)
+    h, w = A.shape[1:]
+    sides = {
+        'left':   lambda k: A[:, :, k].mean(),
+        'right':  lambda k: A[:, :, w - 1 - k].mean(),
+        'top':    lambda k: A[:, k, :].mean(),
+        'bottom': lambda k: A[:, h - 1 - k, :].mean(),
+    }
+    cut = {}
+    for name, cov in sides.items():
+        j = 0
+        while j <= max_lines and cov(j) > 0.9: j += 1
+        # خط حقيقي = كامل في الخارج ثم يتبعه خط شبه فارغ؛ إن بقي الخط التالي ممتلئاً فهو محتوى وليس خطاً
+        cut[name] = j if (0 < j <= max_lines and cov(j) < 0.5) else 0
+    for a in arrs:
+        al = a[..., 3]
+        if cut['left']:   al[:, :cut['left']] = 0
+        if cut['right']:  al[:, w - cut['right']:] = 0
+        if cut['top']:    al[:cut['top'], :] = 0
+        if cut['bottom']: al[h - cut['bottom']:, :] = 0
+    return cut
+
 def open_center_hole(res, hole_frac):
     """يجعل المنطقة المتصلة بالمركز شفافة تماماً (فتحة صورة الشخص) ويعيد قطرها التقريبي."""
     al = res[..., 3]
@@ -461,6 +487,7 @@ def main():
     ap.add_argument('--dither', type=float, default=0.5, help='تنعيم تدرجات الألوان (0-1) لتقليل التقطّع')
     ap.add_argument('--dedup', type=float, default=0.6, help='دمج الإطارات المتشابهة (0 = عطّل). أعلى = ملف أصغر')
     ap.add_argument('--min-fps', type=int, default=15, help='أدنى fps يسمح به الضبط التلقائي (مثل 15 لحركة أنعم)')
+    ap.add_argument('--no-edge-clean', action='store_true', help='عطّل حذف خط الحافة الثابت (عمود/صف شبه شفاف على حدود اللوحة)')
     ap.add_argument('--no-crop', action='store_true', help='عطّل قصّ كل إطار على حدود محتواه')
     ap.add_argument('--target-mb', type=float, default=None, help='الحد الأقصى للحجم (افتراضي 5.5 للهدايا و3.5 للإطارات)')
     ap.add_argument('--store-scale', type=float, default=1.0, help='معامل دقة التخزين (1 = الافتراضي للنوع)')
@@ -509,6 +536,10 @@ def main():
     if a.black_level is None: a.black_level = 0.07
     arrs = [apply_key(im, key, bg, a) for im in frames]
     del frames
+    if not a.no_edge_clean:
+        cut = clean_edges(arrs)
+        if any(cut.values()):
+            print('حُذف خط حافة ثابت (بكسل): ' + ' ، '.join(f'{k}={v}' for k, v in cut.items() if v))
 
     hole_d = 0
     if a.kind == 'frame' and (not a.no_auto_hole or a.hole > 0):
