@@ -41,7 +41,7 @@ jobs:
           python-version: '3.12'
       - name: Install tools
         run: |
-          pip install pillow numpy scipy imagequant pyoxipng
+          pip install pillow numpy scipy imagequant pyoxipng "opencv-contrib-python-headless==4.10.0.84"
           which ffmpeg || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
       - name: Convert
         run: |

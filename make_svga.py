@@ -267,6 +267,154 @@ def crop_cover(im, view_w, view_h):
             nh = int(w / r); im = im.crop((0, (h - nh) // 2, w, (h - nh) // 2 + nh))
     return im
 
+# ───────── قراءة svga جاهز: الخط الزمني الحقيقي + الصوت ─────────
+SRC_INFO = {'audio_blobs': [], 'audio_entries': [], 'fps': None}
+_PNG = b'\x89PNG'
+
+def read_svga(path, view_w, view_h):
+    """يعيد الإطارات كما تُعرض فعلاً (يطبّق موضع/حجم كل sprite)، ويحفظ الصوت المدمج لإعادة تضمينه."""
+    t = parse(zlib.decompress(open(path, 'rb').read()))
+    n = fps = 0; vw, vh = float(view_w), float(view_h)
+    imgs = {}; blobs = []; entries = []
+    for f, w, v in t:
+        if f == 2:
+            pf = {a: b for a, _, b in parse(v)}
+            vw, vh = struct.unpack('<f', pf[1])[0], struct.unpack('<f', pf[2])[0]
+            fps, n = pf.get(3, 0), pf.get(4, 0)
+        elif f == 3:
+            pp = parse(v); key = pp[0][2].decode(); data = pp[1][2]
+            if data[:4] == _PNG: imgs[key] = Image.open(io.BytesIO(data)).convert('RGBA')
+            else: blobs.append((key, data))
+        elif f == 5:
+            e = {a: b for a, _, b in parse(v)}
+            entries.append({'key': e.get(1, b'').decode(), 'start': e.get(2, 0), 'end': e.get(3, 0),
+                            'startTime': e.get(4, 0), 'total': e.get(5, 0)})
+    sprites = []
+    for f, w, v in t:
+        if f == 4:
+            pp = parse(v); key = pp[0][2].decode()
+            if key not in imgs: continue
+            fr = {}
+            j = 0
+            for ff, ww, x in pp[1:]:
+                if ff != 2: continue
+                if x:
+                    d = parse(x); lay = [z for z in d if z[0] == 2]
+                    L = {a: struct.unpack('<f', b)[0] for a, _, b in parse(lay[0][2])} if lay else {}
+                    fr[j] = (L.get(1, 0.0), L.get(2, 0.0), L.get(3, vw), L.get(4, vh))
+                j += 1
+            sprites.append((key, fr))
+    if not n or not sprites: raise SystemExit('تعذّر قراءة الخط الزمني من ملف svga')
+    # عدد بكسلات الصورة لكل وحدة لوحة
+    ratios = []
+    for key, fr in sprites:
+        for j, (x, y, w, h) in fr.items():
+            ratios.append(imgs[key].size[0] / max(w, 1e-3)); break
+    s = float(np.median(ratios)) if ratios else 1.0
+    cw, ch = max(8, int(round(vw * s))), max(8, int(round(vh * s)))
+    frames = []
+    for j in range(n):
+        canvas = None
+        for key, fr in sprites:
+            if j not in fr: continue
+            x, y, w, h = fr[j]
+            im = imgs[key]; tw, th = max(1, int(round(w * s))), max(1, int(round(h * s)))
+            if im.size != (tw, th): im = im.resize((tw, th), Image.LANCZOS)
+            px, py = int(round(x * s)), int(round(y * s))
+            if canvas is None and (px, py) == (0, 0) and im.size == (cw, ch):
+                canvas = im.copy(); continue
+            if canvas is None: canvas = Image.new('RGBA', (cw, ch), (0, 0, 0, 0))
+            layer = Image.new('RGBA', (cw, ch), (0, 0, 0, 0)); layer.paste(im, (px, py))
+            canvas.alpha_composite(layer)
+        frames.append(canvas if canvas is not None else Image.new('RGBA', (cw, ch), (0, 0, 0, 0)))
+    SRC_INFO.update(audio_blobs=blobs, audio_entries=entries, fps=int(fps) or None)
+    return frames
+
+# ───────── دقة فائقة (Super-Resolution) ─────────
+_SR_URL = 'https://raw.githubusercontent.com/Saafke/FSRCNN_Tensorflow/master/models/FSRCNN_x2.pb'
+_SR = {}
+
+def get_sr():
+    """نموذج FSRCNN x2 (خفيف وسريع). يُنزَّل مرة واحدة بجانب السكربت؛ إن تعذّر يعود التكبير العادي."""
+    if 'm' in _SR: return _SR['m']
+    m = None
+    try:
+        import cv2
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'models', 'FSRCNN_x2.pb')
+        if not os.path.exists(path):
+            import urllib.request
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            urllib.request.urlretrieve(_SR_URL, path)
+        m = cv2.dnn_superres.DnnSuperResImpl_create(); m.readModel(path); m.setModel('fsrcnn', 2)
+    except Exception as e:
+        print(f'تنبيه: تعذّر تحميل نموذج الدقة الفائقة ({type(e).__name__})؛ سيُستخدم تكبير Lanczos مع تحديد خفيف.')
+        m = None
+    _SR['m'] = m
+    return m
+
+def sr_upscale(im):
+    """يضاعف دقة صورة RGBA: الألوان (مضروبة مسبقاً فوق الأسود) والألفا كلٌّ على حدة بنموذج SR، مع تحديد خفيف."""
+    import cv2
+    a = np.asarray(im.convert('RGBA'), np.float32) / 255.0
+    prem = (a[..., :3] * a[..., 3:4])
+    bgr = np.ascontiguousarray((prem[..., ::-1] * 255 + 0.5).astype(np.uint8))
+    al = np.ascontiguousarray(np.repeat((a[..., 3:4] * 255 + 0.5).astype(np.uint8), 3, axis=2))
+    m = get_sr()
+    if m is not None:
+        up_c, up_a = m.upsample(bgr), m.upsample(al)[..., 0]
+    else:
+        up_c = cv2.resize(bgr, None, fx=2, fy=2, interpolation=cv2.INTER_LANCZOS4)
+        up_a = cv2.resize(al[..., 0], None, fx=2, fy=2, interpolation=cv2.INTER_LANCZOS4)
+    # تحديد خفيف (unsharp) على الألوان فقط
+    blur = cv2.GaussianBlur(up_c, (0, 0), 1.0)
+    up_c = cv2.addWeighted(up_c, 1.35, blur, -0.35, 0)
+    c = np.clip(up_c[..., ::-1].astype(np.float32) / 255.0, 0, 1)
+    al2 = np.clip(up_a.astype(np.float32) / 255.0, 0, 1)
+    rgb = np.where(al2[..., None] > 1e-3, c / np.maximum(al2[..., None], 1e-3), 0)
+    out = np.dstack([np.clip(rgb, 0, 1), al2])
+    return Image.fromarray((out * 255 + 0.5).astype(np.uint8), 'RGBA')
+
+# ───────── إزالة الضباب/الظلال الثابتة من مصدر مفتّح مسبقاً ─────────
+def defog(arrs, pct=10, floor=0.03, max_samples=30, zone=0.20):
+    """يقدّر «لوحة» ثابتة من الألفا (أدنى قيمة زمنية لكل بكسل) ويطرحها: هكذا تختفي الظلال/الضباب الثابت
+    (مثل فينييت داكن أعلى/أسفل الشاشة) دون مسّ الأجسام المتحركة. يعيد متوسط اللوحة."""
+    if ndi is None or len(arrs) < 6: return 0.0
+    idx = np.linspace(0, len(arrs) - 1, min(max_samples, len(arrs))).astype(int)
+    A = np.stack([arrs[i][..., 3] for i in idx])
+    plate = np.percentile(A, pct, axis=0)
+    plate = np.where(plate > floor, plate, 0.0)
+    plate = ndi.gaussian_filter(plate, 1.2) * 1.05
+    # اللوحة تُطبَّق في شريط أعلى/أسفل اللوحة فقط (حيث يقع الفينييت)، فالأجسام التي تبقى طويلاً وسط الشاشة (كسيارة) لا تُعدّ خلفية
+    h = plate.shape[0]
+    y = np.arange(h, dtype=np.float32) / max(h - 1, 1)
+    band = np.clip(np.maximum((zone - y) / (0.4 * zone), (y - (1 - zone)) / (0.4 * zone)), 0, 1)
+    plate = np.clip(plate * (band * band * (3 - 2 * band))[:, None], 0, 0.98)
+    if plate.max() <= 0: return 0.0
+    for r in arrs:
+        al = r[..., 3]
+        new = np.clip((al - plate) / np.maximum(1.0 - plate, 1e-3), 0, 1)
+        new *= smoothstep(0.0, 0.05, al - plate)         # كتف ناعم: ما يساوي اللوحة تماماً يُمحى
+        r[..., 3] = new
+    edge_haze(arrs)
+    return float(plate.mean())
+
+def edge_haze(arrs, zone=0.13, dark=0.20):
+    """الفينييت الداكن في الفيديو المولَّد يتحرك قليلاً فلا تلتقطه اللوحة الثابتة كاملاً. هنا نخفّف في شريط أعلى/أسفل اللوحة
+    فقط كل بكسل داكن اللون وشبه شفاف (ضباب)، ونترك البكسلات المعتمة (جسم السيارة) والساطعة (الذهب/التوهج) كما هي."""
+    h = arrs[0].shape[0]
+    y = np.arange(h, dtype=np.float32) / max(h - 1, 1)
+    edge = np.maximum(1 - y / zone, 1 - (1 - y) / zone)
+    edge = np.clip(edge, 0, 1); edge = (edge * edge * (3 - 2 * edge))[:, None]
+    for r in arrs:
+        al = r[..., 3]
+        lum = r[..., :3] @ np.array([0.299, 0.587, 0.114], np.float32)
+        haze = (1 - smoothstep(dark * 0.7, dark * 1.4, lum)) * (1 - smoothstep(0.72, 0.95, al)) * edge
+        if ndi is not None:
+            # منطقة صلبة كثيفة (جسم يملأ الحافة، مثل لقطة السيارة القريبة) ليست ضباباً: نحميها
+            dens = ndi.gaussian_filter((al > 0.82).astype(np.float32), 10)
+            haze = haze * (1 - smoothstep(0.30, 0.60, dens))
+        r[..., 3] = al * (1 - haze)
+
 def load_frames(src, view_w, view_h, dec_w, dec_h, fps, max_frames):
     """يعيد قائمة صور PIL RGBA بدقة (dec_w × dec_h) ونسبة اللوحة."""
     tmp = None
@@ -274,14 +422,13 @@ def load_frames(src, view_w, view_h, dec_w, dec_h, fps, max_frames):
         paths = sorted(os.path.join(src, f) for f in os.listdir(src) if f.lower().endswith('.png'))
         if not paths: raise SystemExit('لا توجد صور PNG في المجلد')
     elif src.lower().endswith('.svga'):
-        tmp = tempfile.mkdtemp()
-        t = parse(zlib.decompress(open(src, 'rb').read()))
-        for f, w, v in t:
-            if f == 3:
-                pp = parse(v)
-                open(os.path.join(tmp, pp[0][2].decode() + '.png'), 'wb').write(pp[1][2])
-        paths = sorted(os.path.join(tmp, f) for f in os.listdir(tmp))
-        if not paths: raise SystemExit('لا توجد صور داخل ملف svga')
+        fr0 = read_svga(src, view_w, view_h)[:max_frames]
+        out = []
+        for im in fr0:
+            im = crop_cover(im, view_w, view_h)
+            if im.size[0] > dec_w: im = im.resize((dec_w, dec_h), Image.LANCZOS)
+            out.append(im)
+        return out
     else:
         if not shutil.which('ffmpeg'): raise SystemExit('ffmpeg غير مثبّت')
         tmp = tempfile.mkdtemp()
@@ -398,7 +545,7 @@ def dedup_spans(arrs, thr):
     return keep, owner
 
 # ───────── SVGA ─────────
-def build_svga(pngs, layouts, owner, view_w, view_h, fps, alphas):
+def build_svga(pngs, layouts, owner, view_w, view_h, fps, alphas, audio=None):
     """pngs: صور فريدة؛ layouts: (x,y,w,h) بإحداثيات اللوحة لكل صورة؛ owner[j]: رقم الصورة المعروضة في الإطار j."""
     k = len(pngs); n = len(owner)
     top = bytearray()
@@ -419,6 +566,16 @@ def build_svga(pngs, layouts, owner, view_w, view_h, fps, alphas):
             else:
                 sp += fld(2, 2, b'')
         top += fld(4, 2, bytes(sp))
+    if audio:   # الصوت المدمج في المصدر: يُعاد تضمينه وطوله يتبع عدد الإطارات الجديد
+        for key, data in audio['blobs']:
+            top += fld(3, 2, fld(1, 2, key.encode()) + fld(2, 2, data))
+        for e in audio['entries']:
+            body = fld(1, 2, e['key'].encode())
+            if e['start']: body += fld(2, 0, e['start'])
+            body += fld(3, 0, n if e['end'] >= 0 else 0)
+            if e['startTime']: body += fld(4, 0, e['startTime'])
+            body += fld(5, 0, e['total'] or int(round(n * 1000 / max(fps, 1))))
+            top += fld(5, 2, body)
     return zlib.compress(bytes(top), 9)
 
 def verify(data, n, k, view_w, view_h, fps):
@@ -427,7 +584,7 @@ def verify(data, n, k, view_w, view_h, fps):
     pf = {f: v for f, w, v in parse(p[2])}
     assert struct.unpack('<f', pf[1])[0] == view_w and struct.unpack('<f', pf[2])[0] == view_h
     assert pf[3] == fps and pf[4] == n
-    assert sum(1 for f, w, v in t if f == 3) == k
+    assert sum(1 for f, w, v in t if f == 3 and parse(v)[1][2][:4] == _PNG) == k
     sprites = [v for f, w, v in t if f == 4]
     assert len(sprites) == k
     shown = [0] * n
@@ -507,6 +664,8 @@ def main():
     ap.add_argument('--min-fps', type=int, default=15, help='أدنى fps يسمح به الضبط التلقائي (مثل 15 لحركة أنعم)')
     ap.add_argument('--no-plate', action='store_true', help='عطّل طرح لوحة الخلفية في --key black (يعود لمستوى أسود ثابت)')
     ap.add_argument('--plate-cap', type=float, default=0.30, help='أقصى سطوع يُعدّ خلفية ثابتة (0-1)')
+    ap.add_argument('--sr', action='store_true', help='دقة فائقة ×2 (نموذج FSRCNN) لمصدر svga/صور منخفض الدقة: حواف أنظف وتفاصيل أوضح')
+    ap.add_argument('--no-defog', action='store_true', help='عطّل إزالة الظلال/الضباب الثابت من مصدر svga/صور جاهز')
     ap.add_argument('--no-edge-clean', action='store_true', help='عطّل حذف خط الحافة الثابت (عمود/صف شبه شفاف على حدود اللوحة)')
     ap.add_argument('--no-crop', action='store_true', help='عطّل قصّ كل إطار على حدود محتواه')
     ap.add_argument('--target-mb', type=float, default=None, help='الحد الأقصى للحجم (افتراضي 5.5 للهدايا و3.5 للإطارات)')
@@ -515,11 +674,11 @@ def main():
 
     vw, vh, sw, sh = KINDS[a.kind]
     sw, sh = int(sw * a.store_scale) // 2 * 2, int(sh * a.store_scale) // 2 * 2
-    if a.edge_fade is None: a.edge_fade = 10 if a.kind == 'gift' else 0
+    is_ready = os.path.isdir(a.input) or a.input.lower().endswith('.svga')
+    if a.edge_fade is None: a.edge_fade = 10 if (a.kind == 'gift' and not is_ready) else 0   # المصدر الجاهز بلا حدود فيديو
     if a.fade is None: a.fade = 5 if a.kind == 'gift' else 0
     if a.loop_blend is None: a.loop_blend = 8 if a.kind == 'frame' else 0
     if a.target_mb is None: a.target_mb = 5.5 if a.kind == 'gift' else 3.5
-    is_ready = os.path.isdir(a.input) or a.input.lower().endswith('.svga')
     if a.fps is None:
         a.fps = 20
         if a.input.lower().endswith('.svga'):
@@ -532,6 +691,13 @@ def main():
     frames = load_frames(a.input, vw, vh, sw, sh, a.fps, a.max_frames)
     sw, sh = frames[0].size                      # الدقة الفعلية (لا نتجاوز دقة المصدر الجاهز)
     print(f'إطارات المصدر: {len(frames)} بدقة {sw}x{sh}')
+    if a.sr and is_ready:
+        print('دقة فائقة ×2 ...')
+        frames = [sr_upscale(f) for f in frames]
+        base_w = KINDS[a.kind][2]
+        sw = min(frames[0].size[0], int(base_w * a.store_scale) // 2 * 2)
+        sh = int(round(sw * frames[0].size[1] / frames[0].size[0])) // 2 * 2
+        print(f'بعد الدقة الفائقة: {frames[0].size[0]}x{frames[0].size[1]} (تخزين حتى {sw}x{sh})')
 
     key = a.key
     bg = None
@@ -561,6 +727,9 @@ def main():
     if a.black_level is None: a.black_level = 0.03 if a.plate is not None else 0.07
     arrs = [apply_key(im, key, bg, a) for im in frames]
     del frames
+    if is_ready and not a.no_defog:
+        pm_ = defog(arrs)
+        if pm_ > 0.002: print(f'أُزيل ضباب/ظلال ثابتة (متوسط الكثافة {pm_:.1%})')
     if not a.no_edge_clean:
         cut = clean_edges(arrs)
         if any(cut.values()):
@@ -620,7 +789,9 @@ def main():
     a.fps = out_fps
 
     alphas = [fade_alpha(i, n, a.fade) for i in range(n)]
-    data = build_svga(pngs, layouts, owner, vw, vh, a.fps, alphas)
+    audio = {'blobs': SRC_INFO['audio_blobs'], 'entries': SRC_INFO['audio_entries']} if SRC_INFO['audio_entries'] else None
+    data = build_svga(pngs, layouts, owner, vw, vh, a.fps, alphas, audio)
+    if audio: print(f'الصوت: أُعيد تضمين {len(audio["blobs"])} ملف صوت')
     verify(data, n, len(pngs), vw, vh, a.fps)
     os.makedirs(os.path.dirname(os.path.abspath(a.output)), exist_ok=True)
     open(a.output, 'wb').write(data)
